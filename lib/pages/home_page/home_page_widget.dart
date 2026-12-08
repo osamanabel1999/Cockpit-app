@@ -57,8 +57,7 @@ class _HomePageWidgetState extends State<HomePageWidget> {
                 child: custom_widgets.FlightDeckHub(
                   width: double.infinity,
                   height: double.infinity,
-                  cockpitUrl:
-                      'https://cockpit-htdivqn5i-osama-625b.vercel.app/#cockpit',
+                  cockpitUrl: 'https://cockpit-web-em6d.vercel.app',
                   ecamUrl: 'https://mcdu-web.vercel.app',
                   onPrivacyTap: () async {
                     await launchURL(
