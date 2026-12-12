@@ -17,7 +17,7 @@ void main() async {
   await FlutterFlowTheme.initialize();
 
   await revenue_cat.initialize(
-    "appl_VxjiUQzimeVQpCdQfkIgNwYXXHH",
+    "appl_wVOZTnRCNWbfTDEkVbbsihpyOzr",
     "",
     loadDataAfterLaunch: true,
   );

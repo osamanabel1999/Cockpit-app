@@ -46,7 +46,7 @@ class FlightDeckHub extends StatefulWidget {
 }
 
 class _FlightDeckHubState extends State<FlightDeckHub> {
-  static const String _kAppleApiKey = 'appl_VxjiUQzimeVQpCdQfkIgNwYXXHH';
+  static const String _kAppleApiKey = 'appl_wVOZTnRCNWbfTDEkVbbsihpyOzr';
   static const String _kProEntitlementId = 'a320_cockpit_pro';
   static const String _kDefaultLifetimePackageId = r'$rc_lifetime';
 
