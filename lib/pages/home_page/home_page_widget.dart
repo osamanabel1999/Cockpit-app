@@ -67,6 +67,9 @@ class _HomePageWidgetState extends State<HomePageWidget> {
                     await launchURL(
                         'https://doc-hosting.flycricket.io/terms-of-use-a320-cockpit/ac380e1e-0475-4733-91fc-4771bb7077a8/terms');
                   },
+                  onContactTap: () async {
+                    await launchURL('https://discord.com/invite/3jJkuQeKaz');
+                  },
                 ),
               ),
             ),

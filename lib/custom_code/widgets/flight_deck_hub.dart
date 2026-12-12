@@ -9,15 +9,17 @@ import 'package:flutter/material.dart' hide RepeatMode;
 import 'index.dart'; // Imports other custom widgets
 import 'package:flutter/material.dart';
 
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
-enum _HubPage { home, cockpit, ecam, crosswind, licenses }
+enum _HubPage { home, cockpit, ecam, crosswind, licenses, paywall }
 
 class FlightDeckHub extends StatefulWidget {
   const FlightDeckHub({
@@ -28,6 +30,7 @@ class FlightDeckHub extends StatefulWidget {
     this.ecamUrl,
     this.onPrivacyTap,
     this.onTermsTap,
+    this.onContactTap,
   });
 
   final double? width;
@@ -36,16 +39,264 @@ class FlightDeckHub extends StatefulWidget {
   final String? ecamUrl;
   final Future Function()? onPrivacyTap;
   final Future Function()? onTermsTap;
+  final Future Function()? onContactTap;
 
   @override
   State<FlightDeckHub> createState() => _FlightDeckHubState();
 }
 
 class _FlightDeckHubState extends State<FlightDeckHub> {
+  static const String _kAppleApiKey = 'appl_VxjiUQzimeVQpCdQfkIgNwYXXHH';
+  static const String _kProEntitlementId = 'a320_cockpit_pro';
+  static const String _kDefaultLifetimePackageId = r'$rc_lifetime';
+
   _HubPage _currentPage = _HubPage.home;
+  _HubPage? _pendingTargetPage;
   int _webReloadTick = 0;
   int _crosswindResetTick = 0;
 
+  // RevenueCat State
+  bool _isPro = false;
+  bool _isLoadingOfferings = false;
+  bool _isPurchasing = false;
+  bool _isRestoring = false;
+  Package? _lifetimePackage;
+  String? _livePriceString;
+
+  // Subtle Status Banner State
+  String? _toastMessage;
+  Color _toastAccent = const Color(0xFFFFFFFF);
+  IconData _toastIcon = Icons.info_outline_rounded;
+  Timer? _toastTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _initRevenueCatCheck();
+  }
+
+  @override
+  void dispose() {
+    _toastTimer?.cancel();
+    super.dispose();
+  }
+
+  // ==================== REVENUECAT BACKGROUND SYNC & ACTIONS ====================
+  Future<bool> _ensureConfigured() async {
+    if (kIsWeb) return false;
+    try {
+      final bool configured = await Purchases.isConfigured;
+      if (!configured) {
+        await Purchases.configure(
+          PurchasesConfiguration(_kAppleApiKey),
+        );
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _initRevenueCatCheck() async {
+    if (kIsWeb) return;
+    if (!await _ensureConfigured()) return;
+    await Future.wait([
+      _refreshEntitlementStatus(),
+      _loadLifetimeOffering(),
+    ]);
+  }
+
+  Future<bool> _refreshEntitlementStatus() async {
+    if (!await _ensureConfigured()) return _isPro;
+    try {
+      final CustomerInfo info = await Purchases.getCustomerInfo();
+      final bool hasPro =
+          info.entitlements.active.containsKey(_kProEntitlementId);
+      if (mounted) {
+        setState(() => _isPro = hasPro);
+      }
+      return hasPro;
+    } catch (_) {
+      return _isPro;
+    }
+  }
+
+  Future<void> _loadLifetimeOffering() async {
+    if (!await _ensureConfigured()) return;
+    if (mounted) {
+      setState(() => _isLoadingOfferings = true);
+    }
+    try {
+      final Offerings offerings = await Purchases.getOfferings();
+      final Offering? current = offerings.current;
+      if (current != null) {
+        final Package? pkg = current.lifetime ??
+            current.getPackage(_kDefaultLifetimePackageId) ??
+            (current.availablePackages.isNotEmpty
+                ? current.availablePackages.first
+                : null);
+
+        if (pkg != null && mounted) {
+          setState(() {
+            _lifetimePackage = pkg;
+            _livePriceString = pkg.storeProduct.priceString;
+          });
+        }
+      }
+    } catch (_) {
+      // Handled silently; user can retry seamlessly
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingOfferings = false);
+      }
+    }
+  }
+
+  Future<void> _handlePurchaseLifetime() async {
+    if (_isPurchasing || _isRestoring) return;
+
+    if (kIsWeb) {
+      _showToast('Purchases are available on iOS devices.');
+      return;
+    }
+
+    HapticFeedback.mediumImpact();
+    setState(() => _isPurchasing = true);
+
+    try {
+      if (_lifetimePackage == null) {
+        await _loadLifetimeOffering();
+      }
+
+      final Package? pkg = _lifetimePackage;
+      if (pkg == null) {
+        if (mounted) {
+          _showToast(
+            'Unable to load product right now. Please try again.',
+            isError: true,
+          );
+        }
+        return;
+      }
+
+      await Purchases.purchasePackage(pkg);
+      final bool hasPro = await _refreshEntitlementStatus();
+
+      if (!mounted) return;
+
+      if (hasPro) {
+        HapticFeedback.heavyImpact();
+        final _HubPage destination = _pendingTargetPage ?? _HubPage.home;
+        setState(() {
+          _isPro = true;
+          _pendingTargetPage = null;
+          _currentPage = destination;
+        });
+        _showToast(
+          'Lifetime Pro unlocked. Welcome aboard.',
+          isSuccess: true,
+        );
+      }
+    } on PlatformException catch (e) {
+      final PurchasesErrorCode code = PurchasesErrorHelper.getErrorCode(e);
+      if (code != PurchasesErrorCode.purchaseCancelledError && mounted) {
+        _showToast(
+          'Purchase could not be completed. Please try again.',
+          isError: true,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        _showToast(
+          'Something went wrong. Please try again.',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isPurchasing = false);
+      }
+    }
+  }
+
+  Future<void> _handleRestorePurchases() async {
+    if (_isRestoring || _isPurchasing) return;
+
+    if (kIsWeb) {
+      _showToast('Restore is available on iOS devices.');
+      return;
+    }
+
+    HapticFeedback.lightImpact();
+    setState(() => _isRestoring = true);
+
+    try {
+      if (!await _ensureConfigured()) return;
+      final CustomerInfo info = await Purchases.restorePurchases();
+      final bool hasPro =
+          info.entitlements.active.containsKey(_kProEntitlementId);
+
+      if (!mounted) return;
+
+      if (hasPro) {
+        HapticFeedback.heavyImpact();
+        final _HubPage destination = _currentPage == _HubPage.paywall
+            ? (_pendingTargetPage ?? _HubPage.home)
+            : _currentPage;
+        setState(() {
+          _isPro = true;
+          _pendingTargetPage = null;
+          _currentPage = destination;
+        });
+        _showToast(
+          'Purchase restored. Full access unlocked.',
+          isSuccess: true,
+        );
+      } else {
+        _showToast('No previous purchase found for this account.');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showToast(
+          'Restore failed. Check your connection and try again.',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRestoring = false);
+      }
+    }
+  }
+
+  void _showToast(
+    String message, {
+    bool isSuccess = false,
+    bool isError = false,
+  }) {
+    _toastTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _toastMessage = message;
+      _toastAccent = isSuccess
+          ? const Color(0xFF00E676)
+          : isError
+              ? const Color(0xFFFF5252)
+              : const Color(0xFFD6E2F0);
+      _toastIcon = isSuccess
+          ? Icons.check_circle_outline_rounded
+          : isError
+              ? Icons.error_outline_rounded
+              : Icons.info_outline_rounded;
+    });
+    _toastTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) {
+        setState(() => _toastMessage = null);
+      }
+    });
+  }
+
+  // ==================== NAVIGATION & GATING ====================
   void _openPage(_HubPage page) {
     setState(() {
       _currentPage = page;
@@ -58,6 +309,186 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
     });
   }
 
+  void _openPaywall({_HubPage? targetPage}) {
+    if (targetPage != null) {
+      _pendingTargetPage = targetPage;
+    }
+    if (_livePriceString == null && !_isLoadingOfferings && !kIsWeb) {
+      _loadLifetimeOffering();
+    }
+    setState(() {
+      _currentPage = _HubPage.paywall;
+    });
+  }
+
+  Future<void> _handleProtectedFeatureTap(_HubPage targetPage) async {
+    if (_isPro) {
+      _openPage(targetPage);
+      return;
+    }
+
+    if (_livePriceString == null && !_isLoadingOfferings && !kIsWeb) {
+      _loadLifetimeOffering();
+    }
+
+    HapticFeedback.lightImpact();
+    _pendingTargetPage = targetPage;
+    await _showUnlockPromptDialog(targetPage);
+  }
+
+  // ==================== CLEAN APPLE-GRADE UNLOCK DIALOG ====================
+  Future<void> _showUnlockPromptDialog(_HubPage targetPage) async {
+    final bool isCockpit = targetPage == _HubPage.cockpit;
+    final String title =
+        isCockpit ? 'Home Cockpit & MCDU' : 'ECAM & Hydraulics';
+    final String description = isCockpit
+        ? 'Unlock the interactive overhead panel, PFD/ND, EFB and full gate-to-gate MCDU trainer.'
+        : 'Unlock live hydraulic loops, PTU logic and interactive ECAM failure monitoring.';
+
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Unlock Pro',
+      barrierColor: const Color(0xB803060B),
+      transitionDuration: const Duration(milliseconds: 210),
+      pageBuilder: (dialogContext, anim1, anim2) {
+        return BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(24, 26, 24, 18),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0E1522),
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: const Color(0xFF1F2D42),
+                        width: 1,
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x99000000),
+                          blurRadius: 32,
+                          offset: Offset(0, 14),
+                        ),
+                      ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF152033),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: const Color(0xFF25354E),
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.lock_outline_rounded,
+                              color: Colors.white,
+                              size: 22,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        Text(
+                          title,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 19,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.3,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          description,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Color(0xFF8E9FB5),
+                            fontSize: 13.5,
+                            height: 1.45,
+                          ),
+                        ),
+                        const SizedBox(height: 22),
+                        SizedBox(
+                          height: 48,
+                          child: ElevatedButton(
+                            onPressed: () {
+                              Navigator.of(dialogContext).pop();
+                              _openPaywall(targetPage: targetPage);
+                            },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: const Color(0xFF080D16),
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                            ),
+                            child: const Text(
+                              'Unlock Lifetime',
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.1,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextButton(
+                          onPressed: () => Navigator.of(dialogContext).pop(),
+                          style: TextButton.styleFrom(
+                            foregroundColor: const Color(0xFF7D90A8),
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                          ),
+                          child: const Text(
+                            'Not Now',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+      transitionBuilder: (ctx, anim, secondaryAnim, child) {
+        final curved = CurvedAnimation(
+          parent: anim,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.94, end: 1.0).animate(curved),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
+  // ==================== BUILD ROOT ====================
   @override
   Widget build(BuildContext context) {
     return SizedBox(
@@ -94,6 +525,62 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
                 child: _buildCurrentView(),
               ),
             ),
+            if (_toastMessage != null)
+              Positioned(
+                left: 20,
+                right: 20,
+                top: MediaQuery.of(context).padding.top + 12,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xF5111A29),
+                          borderRadius: BorderRadius.circular(13),
+                          border: Border.all(
+                            color: _toastAccent.withAlpha(90),
+                            width: 1,
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Color(0x66000000),
+                              blurRadius: 18,
+                              offset: Offset(0, 6),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _toastIcon,
+                              color: _toastAccent,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: Text(
+                                _toastMessage!,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -146,7 +633,387 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
           accentColor: const Color(0xFF8FA8C8),
           body: const _LicensesView(),
         );
+      case _HubPage.paywall:
+        return _buildPaywallScreen();
     }
+  }
+
+  // ==================== CLEAN MINIMALIST PAYWALL SCREEN ====================
+  Widget _buildPaywallScreen() {
+    return SafeArea(
+      key: const ValueKey('page_paywall'),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final bool isTablet = constraints.maxWidth >= 650;
+
+          return CustomScrollView(
+            physics: const ClampingScrollPhysics(),
+            slivers: [
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    isTablet ? 36 : 24,
+                    12,
+                    isTablet ? 36 : 24,
+                    20,
+                  ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 440),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // Minimal Top Close Button
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              Material(
+                                color: Colors.transparent,
+                                child: InkWell(
+                                  onTap: _goHome,
+                                  borderRadius: BorderRadius.circular(20),
+                                  child: Container(
+                                    width: 34,
+                                    height: 34,
+                                    decoration: BoxDecoration(
+                                      color: const Color(0x18FFFFFF),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: const Color(0x22FFFFFF),
+                                      ),
+                                    ),
+                                    child: const Icon(
+                                      Icons.close_rounded,
+                                      color: Color(0xFFB4C3D6),
+                                      size: 18,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const Spacer(flex: 2),
+
+                          // Clean App Mark & Headline
+                          Center(
+                            child: Container(
+                              width: 56,
+                              height: 56,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF101929),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: const Color(0xFF22334C),
+                                  width: 1,
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.flight_takeoff_rounded,
+                                color: Colors.white,
+                                size: 26,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 22),
+                          const Text(
+                            'A320 Flight Suite Pro',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 27,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -0.6,
+                              height: 1.15,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Pay once. Own it forever.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Color(0xFF8C9EB5),
+                              fontSize: 15,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+
+                          const SizedBox(height: 32),
+
+                          // 4 Clean Compact Feature Lines
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: Column(
+                              children: [
+                                _buildCleanFeatureLine(
+                                  'Interactive Overhead, PFD/ND & EFB panels',
+                                ),
+                                const SizedBox(height: 15),
+                                _buildCleanFeatureLine(
+                                  'Key-by-key MCDU gate-to-gate trainer',
+                                ),
+                                const SizedBox(height: 15),
+                                _buildCleanFeatureLine(
+                                  'Live ECAM & hydraulic failure simulations',
+                                ),
+                                const SizedBox(height: 15),
+                                _buildCleanFeatureLine(
+                                  'One-time payment — all future updates free',
+                                ),
+                              ],
+                            ),
+                          ),
+
+                          const Spacer(flex: 3),
+                          const SizedBox(height: 28),
+
+                          // Single Clean Lifetime Summary Strip
+                          InkWell(
+                            onTap: (_livePriceString == null &&
+                                    !_isLoadingOfferings &&
+                                    !kIsWeb)
+                                ? _loadLifetimeOffering
+                                : null,
+                            borderRadius: BorderRadius.circular(16),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 16,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0E1624),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: const Color(0xFF23324A),
+                                  width: 1,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Lifetime Access',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 15.5,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: -0.2,
+                                          ),
+                                        ),
+                                        SizedBox(height: 3),
+                                        Text(
+                                          'One-time purchase • No subscription',
+                                          style: TextStyle(
+                                            color: Color(0xFF7D90A8),
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  if (_isLoadingOfferings)
+                                    const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        valueColor:
+                                            AlwaysStoppedAnimation<Color>(
+                                          Color(0xFF8C9EB5),
+                                        ),
+                                      ),
+                                    )
+                                  else if (_livePriceString != null)
+                                    Text(
+                                      _livePriceString!,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 20,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.3,
+                                      ),
+                                    )
+                                  else
+                                    const Text(
+                                      'Once',
+                                      style: TextStyle(
+                                        color: Color(0xFFB4C3D6),
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+
+                          const SizedBox(height: 14),
+
+                          // Crisp Pure-White Primary CTA Button
+                          SizedBox(
+                            height: 54,
+                            child: ElevatedButton(
+                              onPressed: _isPurchasing
+                                  ? null
+                                  : _handlePurchaseLifetime,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.white,
+                                disabledBackgroundColor:
+                                    const Color(0xCCFFFFFF),
+                                foregroundColor: const Color(0xFF070B12),
+                                elevation: 0,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(15),
+                                ),
+                              ),
+                              child: _isPurchasing
+                                  ? const SizedBox(
+                                      width: 20,
+                                      height: 20,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.2,
+                                        valueColor:
+                                            AlwaysStoppedAnimation<Color>(
+                                          Color(0xFF070B12),
+                                        ),
+                                      ),
+                                    )
+                                  : Text(
+                                      _livePriceString != null
+                                          ? 'Unlock Lifetime • $_livePriceString'
+                                          : 'Unlock Lifetime',
+                                      style: const TextStyle(
+                                        fontSize: 15.5,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: -0.2,
+                                      ),
+                                    ),
+                            ),
+                          ),
+
+                          const SizedBox(height: 18),
+
+                          // Quiet Minimal Footer Links
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 2,
+                            runSpacing: 4,
+                            children: [
+                              _buildPaywallFooterAction(
+                                label: _isRestoring
+                                    ? 'Restoring...'
+                                    : 'Restore Purchase',
+                                onTap: _isRestoring
+                                    ? () {}
+                                    : _handleRestorePurchases,
+                              ),
+                              _buildLegalDot(),
+                              _buildPaywallFooterAction(
+                                label: 'Privacy Policy',
+                                onTap: () async {
+                                  if (widget.onPrivacyTap != null) {
+                                    await widget.onPrivacyTap!();
+                                  }
+                                },
+                              ),
+                              _buildLegalDot(),
+                              _buildPaywallFooterAction(
+                                label: 'Terms of Use',
+                                onTap: () async {
+                                  if (widget.onTermsTap != null) {
+                                    await widget.onTermsTap!();
+                                  }
+                                },
+                              ),
+                              _buildLegalDot(),
+                              _buildPaywallFooterAction(
+                                label: 'Contact Us',
+                                onTap: () async {
+                                  if (widget.onContactTap != null) {
+                                    await widget.onContactTap!();
+                                  }
+                                },
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildCleanFeatureLine(String text) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Container(
+          width: 22,
+          height: 22,
+          decoration: BoxDecoration(
+            color: const Color(0x16FFFFFF),
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: const Color(0x28FFFFFF),
+              width: 1,
+            ),
+          ),
+          child: const Icon(
+            Icons.check_rounded,
+            color: Colors.white,
+            size: 13,
+          ),
+        ),
+        const SizedBox(width: 13),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Color(0xFFDCE5F0),
+              fontSize: 14.5,
+              fontWeight: FontWeight.w500,
+              height: 1.3,
+              letterSpacing: -0.1,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPaywallFooterAction({
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Text(
+          label,
+          style: const TextStyle(
+            color: Color(0xFF6F829B),
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
   }
 
   // ==================== HOME SCREEN ====================
@@ -191,7 +1058,8 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
                               Color(0xFF10221E),
                               Color(0xFF0C141E),
                             ],
-                            onTap: () => _openPage(_HubPage.ecam),
+                            onTap: () =>
+                                _handleProtectedFeatureTap(_HubPage.ecam),
                             compact: true,
                           ),
                         ),
@@ -259,7 +1127,8 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
                                         Color(0xFF10231F),
                                         Color(0xFF0C1522),
                                       ],
-                                      onTap: () => _openPage(_HubPage.ecam),
+                                      onTap: () => _handleProtectedFeatureTap(
+                                          _HubPage.ecam),
                                     ),
                                   ),
                                   const SizedBox(height: 18),
@@ -311,7 +1180,9 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
                                             Color(0xFF10231F),
                                             Color(0xFF0C1522),
                                           ],
-                                          onTap: () => _openPage(_HubPage.ecam),
+                                          onTap: () =>
+                                              _handleProtectedFeatureTap(
+                                                  _HubPage.ecam),
                                         ),
                                       ),
                                       const SizedBox(width: 18),
@@ -357,7 +1228,8 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
                                       Color(0xFF10231F),
                                       Color(0xFF0C1522),
                                     ],
-                                    onTap: () => _openPage(_HubPage.ecam),
+                                    onTap: () => _handleProtectedFeatureTap(
+                                        _HubPage.ecam),
                                   ),
                                 ),
                                 const SizedBox(height: 14),
@@ -497,7 +1369,7 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
       color: Colors.transparent,
       borderRadius: BorderRadius.circular(22),
       child: InkWell(
-        onTap: () => _openPage(_HubPage.cockpit),
+        onTap: () => _handleProtectedFeatureTap(_HubPage.cockpit),
         borderRadius: BorderRadius.circular(22),
         splashColor: const Color(0x2600D2FF),
         highlightColor: const Color(0x1400D2FF),
@@ -814,7 +1686,7 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
     );
   }
 
-  // ==================== BOTTOM LEGAL ROW ====================
+  // ==================== SMART BOTTOM LEGAL / RESTORE ROW ====================
   Widget _buildFooterRow() {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
@@ -844,10 +1716,16 @@ class _FlightDeckHubState extends State<FlightDeckHub> {
             },
           ),
           _buildLegalDot(),
-          _buildLegalLink(
-            label: 'Licenses',
-            onTap: () => _openPage(_HubPage.licenses),
-          ),
+          if (_isPro)
+            _buildLegalLink(
+              label: 'Licenses',
+              onTap: () => _openPage(_HubPage.licenses),
+            )
+          else
+            _buildLegalLink(
+              label: _isRestoring ? 'Restoring...' : 'Restore Purchase',
+              onTap: _isRestoring ? () {} : _handleRestorePurchases,
+            ),
         ],
       ),
     );
